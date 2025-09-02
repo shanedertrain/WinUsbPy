@@ -42,13 +42,13 @@ class UsbDevice:
         self.logger.debug(f"UsbDevice initialized: {self}")
 
     def init_device(self) -> bool:
-        print(f"Initializing {self.name} with: {self.path}")
+        self.logger.debug(f"Initializing {self.name} with: {self.path}")
 
         # Reset internal handles first to avoid stale state
         self.handle_winusb = c_void_p()
         self.handle_file = INVALID_HANDLE_VALUE
 
-        print(f"[DEBUG] Opening handle for {self.path}, handle={self.handle_winusb}")
+        self.logger.debug(f"[DEBUG] Opening handle for {self.path}, handle={self.handle_winusb}")
 
         # Open the device (should be a WinUSB *interface* path if promotion succeeded)
         self.handle_file = self.api.exec_function_kernel32(
