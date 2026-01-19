@@ -3,7 +3,7 @@ import ctypes
 from enum import Enum
 from dataclasses import dataclass
 from ctypes import c_byte, byref, sizeof, c_ulong, resize, wstring_at, c_void_p, c_ubyte, create_string_buffer, WinError
-from ctypes.wintypes import DWORD, HANDLE
+from ctypes.wintypes import DWORD, HANDLE, LPVOID, BOOL
 from typing import Optional
 from pathlib import Path
 from .winusb import WinUSBApi
@@ -21,6 +21,11 @@ from .logger import Logger, logging
 def is_64bit():
     return struct.calcsize('P') * 8 == 64
 
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+CancelIoEx = _kernel32.CancelIoEx
+CancelIoEx.argtypes = (HANDLE, LPVOID)
+CancelIoEx.restype  = BOOL
+
 @dataclass
 class UsbDevice:
     name:str
@@ -37,38 +42,71 @@ class UsbDevice:
         self.logger.debug(f"UsbDevice initialized: {self}")
 
     def init_device(self) -> bool:
-        # Open the device
-        self.handle_file = self.api.exec_function_kernel32(CreateFile, self.path, 
-                                                            GENERIC_WRITE | GENERIC_READ,
-                                                            FILE_SHARE_WRITE | FILE_SHARE_READ, None, 
-                                                            OPEN_EXISTING,
-                                                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, None)
+        self.logger.debug(f"Initializing {self.name} with: {self.path}")
 
-        # Check if the device handle is valid
+        # Reset internal handles first to avoid stale state
+        self.handle_winusb = c_void_p()
+        self.handle_file = INVALID_HANDLE_VALUE
+
+        self.logger.debug(f"[DEBUG] Opening handle for {self.path}, handle={self.handle_winusb}")
+
+        # Open the device (should be a WinUSB *interface* path if promotion succeeded)
+        self.handle_file = self.api.exec_function_kernel32(
+            CreateFile,
+            self.path,
+            GENERIC_WRITE | GENERIC_READ,
+            FILE_SHARE_WRITE | FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+            None
+        )
+
         if self.handle_file == INVALID_HANDLE_VALUE:
-            self.logger.error(f"Failed to open device at {self.path}. Invalid handle.")
-            return False  # Failed to open device
+            err = self.get_last_error_code()
+            self.logger.error(f"CreateFile failed for {self.path}: {err}")
+            return False
 
         self.logger.debug(f"Device opened successfully at {self.path}")
 
         # Initialize WinUSB handle
         result = self.api.exec_function_winusb(WinUsb_Initialize, self.handle_file, byref(self.handle_winusb))
-        
+
         if result == 0:
             err = self.get_last_error_code()
-            raise ctypes.WinError()
+            self.logger.error(f"WinUsb_Initialize failed for {self.path}: {err}")
+            # Clean up to avoid leaking/keeping stale handles
+            try:
+                self.api.exec_function_kernel32(Close_Handle, self.handle_file)
+            except Exception:
+                pass
+            self.handle_file = INVALID_HANDLE_VALUE
+            self.handle_winusb = c_void_p()
+            raise ctypes.WinError(err)
 
         self.logger.debug("WinUSB handle initialized successfully.")
-
         return True
     
     def get_last_error_code(self):
         return self.api.exec_function_kernel32(GetLastError)
 
-    def close_device(self):
+    def close_device(self) -> bool:
+        """Abort pending overlapped I/O and free the WinUSB handle."""
+        # abort any pending overlapped I/O
+        try:
+            CancelIoEx(self.handle_file, None)
+        except Exception:
+            pass
+
+        # free native handles
         result_file = self.api.exec_function_kernel32(Close_Handle, self.handle_file)
         result_winusb = self.api.exec_function_winusb(WinUsb_Free, self.handle_winusb)
-        return result_file != 0 and result_winusb != 0
+
+        # clear internal state
+        self.handle_file = INVALID_HANDLE_VALUE
+        self.handle_winusb = c_void_p()
+
+        return bool(result_file != 0 and result_winusb != 0)
 
     def query_device_info(self, query=1):
         info_type = c_ulong(query)
@@ -270,35 +308,78 @@ class WinUsbPy(object):
         value = sum(flag for key, flag in flag_map.items() if kwargs.get(key)) or 0x00000010
         return DWORD(value)
 
-    def _enumerate_usb_devices(self, handle, guid:GUIDEnum) -> list[UsbDevice]:
-        """Enumerate USB devices and return a dictionary of device names and paths."""
-        devices:list[UsbDevice] = []
+    def _get_winusb_interface_path_for_devnode(self, hdi, devinfo) -> Optional[str]:
+        """
+        Given an HDEVINFO (hdi) and SP_DEVINFO_DATA (devinfo) for a specific device,
+        try to fetch the WinUSB *interface* path for that SAME device node using the
+        WinUSB interface GUID (GUIDEnum.USB_WINUSB). Returns None if not present.
+        """
+        if_data = SpDeviceInterfaceData()
+        if_data.cb_size = sizeof(if_data)
 
-        # Type hinting for these variables
+        # Restrict enumeration to THIS devnode by passing devinfo
+        ok = self.api.exec_function_setupapi(
+            SetupDiEnumDeviceInterfaces,
+            hdi,
+            byref(devinfo),
+            byref(self.GUIDEnum.USB_WINUSB.value),
+            DWORD(0),
+            byref(if_data),
+        )
+        if not ok:
+            return None  # this device doesn't expose USB_WINUSB (or not registered)
+
+        # Query required size, then fetch detail
+        required = DWORD(0)
+        self.api.exec_function_setupapi(
+            SetupDiGetDeviceInterfaceDetail, hdi, byref(if_data), None, 0, byref(required), None
+        )
+
+        detail = SpDeviceInterfaceDetailData()
+        resize(detail, required.value)
+
+        for cb_size in (8, 6, 5):  # unicode struct size compatibility
+            detail.cb_size = cb_size
+            ok = self.api.exec_function_setupapi(
+                SetupDiGetDeviceInterfaceDetail, hdi, byref(if_data),
+                byref(detail), required, byref(required), None
+            )
+            if ok:
+                return wstring_at(byref(detail, sizeof(DWORD)))
+
+        return None
+
+    def _enumerate_usb_devices(self, handle, guid:GUIDEnum) -> list[UsbDevice]:
+        """Enumerate USB devices and return a list of UsbDevice objects.
+           If possible, promote each to its WinUSB *interface* path so CreateFile→WinUsb_Initialize works in multi-process."""
+        devices: list[UsbDevice] = []
+
         sp_device_interface_data: SpDeviceInterfaceData = SpDeviceInterfaceData()
         sp_device_interface_data.cb_size = sizeof(sp_device_interface_data)
-        
+
         sp_device_interface_detail_data: SpDeviceInterfaceDetailData = SpDeviceInterfaceDetailData()
-        
+
         sp_device_info_data: SpDevinfoData = SpDevinfoData()
         sp_device_info_data.cb_size = sizeof(sp_device_info_data)
 
         i = 0
         required_size = DWORD(0)
-        member_index = DWORD(i)
+        member_index = DWORD(0)
         cb_sizes = (8, 6, 5)  # Different sizes for different architectures
 
         while self.api.exec_function_setupapi(
             SetupDiEnumDeviceInterfaces, handle, None, byref(guid.value),
             member_index, byref(sp_device_interface_data)
         ):
+            # First call: how big is the detail buffer?
             self.api.exec_function_setupapi(
                 SetupDiGetDeviceInterfaceDetail, handle,
                 byref(sp_device_interface_data), None, 0, byref(required_size), None
             )
             resize(sp_device_interface_detail_data, required_size.value)
 
-            path: str = None  # Initialize path variable with type hinting
+            path: Optional[str] = None
+            # IMPORTANT: pass sp_device_info_data to fill the devnode info
             for cb_size in cb_sizes:
                 sp_device_interface_detail_data.cb_size = cb_size
                 ret = self.api.exec_function_setupapi(
@@ -310,12 +391,25 @@ class WinUsbPy(object):
                     cb_sizes = (cb_size,)
                     path = wstring_at(byref(sp_device_interface_detail_data, sizeof(DWORD)))
                     break
+
             if path is None:
                 raise ctypes.WinError()
 
-            name = self._get_device_friendly_name(handle, sp_device_info_data, path)
-            devices.append(UsbDevice(name, path, self.api, logging_level=self.logging_level, 
-                                        logging_filepath=self.log_filepath))
+            # Try to promote THIS device to its WinUSB *interface* path using its devnode
+            winusb_path = None
+            try:
+                winusb_path = self._get_winusb_interface_path_for_devnode(handle, sp_device_info_data)
+            except Exception:
+                # Non-fatal; we'll fall back to the original path
+                winusb_path = None
+
+            chosen_path = winusb_path or path  # prefer WinUSB interface path if available
+
+            name = self._get_device_friendly_name(handle, sp_device_info_data, chosen_path)
+            devices.append(UsbDevice(
+                name, chosen_path, self.api,
+                logging_level=self.logging_level, logging_filepath=self.log_filepath
+            ))
 
             i += 1
             member_index = DWORD(i)
