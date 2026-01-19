@@ -1,5 +1,7 @@
+import os
 import struct
 import ctypes
+from time import perf_counter
 from enum import Enum
 from dataclasses import dataclass
 from ctypes import c_byte, byref, sizeof, c_ulong, resize, wstring_at, c_void_p, c_ubyte, create_string_buffer, WinError
@@ -26,6 +28,60 @@ CancelIoEx = _kernel32.CancelIoEx
 CancelIoEx.argtypes = (HANDLE, LPVOID)
 CancelIoEx.restype  = BOOL
 
+
+def _profile_enabled_from_env() -> bool:
+    """Return True when profiling is enabled via the env var WINUSB_PROFILE."""
+    raw = os.environ.get("WINUSB_PROFILE")
+    if raw is None:
+        return False
+    return raw not in ("0", "false", "False", "")
+
+
+class _NullTimer:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return False
+
+
+class _ProfileTimer:
+    def __init__(self, profiler: "_Profiler", label: str, extra: Optional[str] = None) -> None:
+        self.profiler = profiler
+        self.label = label
+        self.extra = extra
+        self.start = None
+
+    def __enter__(self):
+        self.start = perf_counter()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.start is None:
+            return False
+        elapsed_ms = (perf_counter() - self.start) * 1000
+        self.profiler.log(self.label, elapsed_ms, self.extra)
+        return False
+
+
+class _Profiler:
+    def __init__(self, enabled: bool, logger):
+        self.enabled = enabled
+        self.logger = logger
+
+    def time(self, label: str, extra: Optional[str] = None):
+        if not self.enabled:
+            return _NullTimer()
+        return _ProfileTimer(self, label, extra)
+
+    def log(self, label: str, duration_ms: float, extra: Optional[str] = None):
+        if not self.enabled:
+            return
+        msg = f"[PROFILE] {label} took {duration_ms:.2f}ms"
+        if extra:
+            msg += f" | {extra}"
+        self.logger.debug(msg)
+
 @dataclass
 class UsbDevice:
     name:str
@@ -36,56 +92,65 @@ class UsbDevice:
     interface_index:int = -1
     logging_level:int = logging.INFO
     logging_filepath:Optional[Path] = None
+    profiler: Optional[_Profiler] = None
 
     def __post_init__(self):
         self.logger = Logger(self.name, level=self.logging_level, log_file=self.logging_filepath).get_logger()
         self.logger.debug(f"UsbDevice initialized: {self}")
+        if not self.profiler:
+            self.profiler = _Profiler(False, self.logger)
+
+    def _profile_time(self, label: str, extra: Optional[str] = None):
+        return self.profiler.time(label, extra)
 
     def init_device(self) -> bool:
         self.logger.debug(f"Initializing {self.name} with: {self.path}")
 
-        # Reset internal handles first to avoid stale state
-        self.handle_winusb = c_void_p()
-        self.handle_file = INVALID_HANDLE_VALUE
-
-        self.logger.debug(f"[DEBUG] Opening handle for {self.path}, handle={self.handle_winusb}")
-
-        # Open the device (should be a WinUSB *interface* path if promotion succeeded)
-        self.handle_file = self.api.exec_function_kernel32(
-            CreateFile,
-            self.path,
-            GENERIC_WRITE | GENERIC_READ,
-            FILE_SHARE_WRITE | FILE_SHARE_READ,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
-            None
-        )
-
-        if self.handle_file == INVALID_HANDLE_VALUE:
-            err = self.get_last_error_code()
-            self.logger.error(f"CreateFile failed for {self.path}: {err}")
-            return False
-
-        self.logger.debug(f"Device opened successfully at {self.path}")
-
-        # Initialize WinUSB handle
-        result = self.api.exec_function_winusb(WinUsb_Initialize, self.handle_file, byref(self.handle_winusb))
-
-        if result == 0:
-            err = self.get_last_error_code()
-            self.logger.error(f"WinUsb_Initialize failed for {self.path}: {err}")
-            # Clean up to avoid leaking/keeping stale handles
-            try:
-                self.api.exec_function_kernel32(Close_Handle, self.handle_file)
-            except Exception:
-                pass
-            self.handle_file = INVALID_HANDLE_VALUE
+        with self._profile_time("UsbDevice.init_device"):
+            # Reset internal handles first to avoid stale state
             self.handle_winusb = c_void_p()
-            raise ctypes.WinError(err)
+            self.handle_file = INVALID_HANDLE_VALUE
 
-        self.logger.debug("WinUSB handle initialized successfully.")
-        return True
+            self.logger.debug(f"[DEBUG] Opening handle for {self.path}, handle={self.handle_winusb}")
+
+            # Open the device (should be a WinUSB *interface* path if promotion succeeded)
+            with self._profile_time("UsbDevice.CreateFileW"):
+                self.handle_file = self.api.exec_function_kernel32(
+                    CreateFile,
+                    self.path,
+                    GENERIC_WRITE | GENERIC_READ,
+                    FILE_SHARE_WRITE | FILE_SHARE_READ,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                    None
+                )
+
+            if self.handle_file == INVALID_HANDLE_VALUE:
+                err = self.get_last_error_code()
+                self.logger.error(f"CreateFile failed for {self.path}: {err}")
+                return False
+
+            self.logger.debug(f"Device opened successfully at {self.path}")
+
+            # Initialize WinUSB handle
+            with self._profile_time("UsbDevice.WinUsb_Initialize"):
+                result = self.api.exec_function_winusb(WinUsb_Initialize, self.handle_file, byref(self.handle_winusb))
+
+            if result == 0:
+                err = self.get_last_error_code()
+                self.logger.error(f"WinUsb_Initialize failed for {self.path}: {err}")
+                # Clean up to avoid leaking/keeping stale handles
+                try:
+                    self.api.exec_function_kernel32(Close_Handle, self.handle_file)
+                except Exception:
+                    pass
+                self.handle_file = INVALID_HANDLE_VALUE
+                self.handle_winusb = c_void_p()
+                raise ctypes.WinError(err)
+
+            self.logger.debug("WinUSB handle initialized successfully.")
+            return True
     
     def get_last_error_code(self):
         return self.api.exec_function_kernel32(GetLastError)
@@ -281,7 +346,15 @@ class WinUsbPy(object):
     def __init__(self, logging_level=logging.INFO, log_filepath: Optional[Path]=None):
         self.logging_level = logging_level
         self.log_filepath = log_filepath
-        self.api = WinUSBApi()
+        self.profile_enabled = _profile_enabled_from_env()
+        logger_name = "WinUsbPyProfile" if self.profile_enabled else "WinUsbPy"
+        # Profile mode always logs at DEBUG to capture timings.
+        logger_level = logging.DEBUG if self.profile_enabled else self.logging_level
+        self.logger = Logger(logger_name, log_file=self.log_filepath, level=logger_level).get_logger()
+        self.profiler = _Profiler(self.profile_enabled, self.logger)
+        if self.profile_enabled:
+            self.logger.debug("WINUSB_PROFILE enabled; capturing initialization timings.")
+        self.api = WinUSBApi(profiler=self.profiler)
 
     def get_usb_devices(self, guid:GUIDEnum, **kwargs) -> list[UsbDevice]:
         """Retrieve a dictionary of connected USB devices with their paths."""
@@ -314,6 +387,8 @@ class WinUsbPy(object):
         try to fetch the WinUSB *interface* path for that SAME device node using the
         WinUSB interface GUID (GUIDEnum.USB_WINUSB). Returns None if not present.
         """
+        start = perf_counter()
+        result_path: Optional[str] = None
         if_data = SpDeviceInterfaceData()
         if_data.cb_size = sizeof(if_data)
 
@@ -327,6 +402,11 @@ class WinUsbPy(object):
             byref(if_data),
         )
         if not ok:
+            self.profiler.log(
+                "WinUsbPy.promote_winusb_interface",
+                (perf_counter() - start) * 1000,
+                extra="found=False"
+            )
             return None  # this device doesn't expose USB_WINUSB (or not registered)
 
         # Query required size, then fetch detail
@@ -345,9 +425,15 @@ class WinUsbPy(object):
                 byref(detail), required, byref(required), None
             )
             if ok:
-                return wstring_at(byref(detail, sizeof(DWORD)))
+                result_path = wstring_at(byref(detail, sizeof(DWORD)))
+                break
 
-        return None
+        self.profiler.log(
+            "WinUsbPy.promote_winusb_interface",
+            (perf_counter() - start) * 1000,
+            extra=f"found={bool(result_path)}"
+        )
+        return result_path
 
     def _enumerate_usb_devices(self, handle, guid:GUIDEnum) -> list[UsbDevice]:
         """Enumerate USB devices and return a list of UsbDevice objects.
@@ -367,68 +453,90 @@ class WinUsbPy(object):
         member_index = DWORD(0)
         cb_sizes = (8, 6, 5)  # Different sizes for different architectures
 
-        while self.api.exec_function_setupapi(
-            SetupDiEnumDeviceInterfaces, handle, None, byref(guid.value),
-            member_index, byref(sp_device_interface_data)
-        ):
-            # First call: how big is the detail buffer?
-            self.api.exec_function_setupapi(
-                SetupDiGetDeviceInterfaceDetail, handle,
-                byref(sp_device_interface_data), None, 0, byref(required_size), None
-            )
-            resize(sp_device_interface_detail_data, required_size.value)
+        with self.profiler.time("WinUsbPy.enumerate_devices"):
+            while self.api.exec_function_setupapi(
+                SetupDiEnumDeviceInterfaces, handle, None, byref(guid.value),
+                member_index, byref(sp_device_interface_data)
+            ):
+                device_start = perf_counter()
+                cb_attempts = 0
+                used_cb_size = None
 
-            path: Optional[str] = None
-            # IMPORTANT: pass sp_device_info_data to fill the devnode info
-            for cb_size in cb_sizes:
-                sp_device_interface_detail_data.cb_size = cb_size
-                ret = self.api.exec_function_setupapi(
+                # First call: how big is the detail buffer?
+                self.api.exec_function_setupapi(
                     SetupDiGetDeviceInterfaceDetail, handle,
-                    byref(sp_device_interface_data), byref(sp_device_interface_detail_data),
-                    required_size, byref(required_size), byref(sp_device_info_data)
+                    byref(sp_device_interface_data), None, 0, byref(required_size), None
                 )
-                if ret:
-                    cb_sizes = (cb_size,)
-                    path = wstring_at(byref(sp_device_interface_detail_data, sizeof(DWORD)))
-                    break
+                resize(sp_device_interface_detail_data, required_size.value)
 
-            if path is None:
-                raise ctypes.WinError()
+                path: Optional[str] = None
+                # IMPORTANT: pass sp_device_info_data to fill the devnode info
+                for cb_size in cb_sizes:
+                    cb_attempts += 1
+                    sp_device_interface_detail_data.cb_size = cb_size
+                    ret = self.api.exec_function_setupapi(
+                        SetupDiGetDeviceInterfaceDetail, handle,
+                        byref(sp_device_interface_data), byref(sp_device_interface_detail_data),
+                        required_size, byref(required_size), byref(sp_device_info_data)
+                    )
+                    if ret:
+                        cb_sizes = (cb_size,)
+                        used_cb_size = cb_size
+                        path = wstring_at(byref(sp_device_interface_detail_data, sizeof(DWORD)))
+                        break
 
-            # Try to promote THIS device to its WinUSB *interface* path using its devnode
-            winusb_path = None
-            try:
-                winusb_path = self._get_winusb_interface_path_for_devnode(handle, sp_device_info_data)
-            except Exception:
-                # Non-fatal; we'll fall back to the original path
+                if path is None:
+                    raise ctypes.WinError()
+
+                # Try to promote THIS device to its WinUSB *interface* path using its devnode
                 winusb_path = None
+                try:
+                    winusb_path = self._get_winusb_interface_path_for_devnode(handle, sp_device_info_data)
+                except Exception:
+                    # Non-fatal; we'll fall back to the original path
+                    winusb_path = None
 
-            chosen_path = winusb_path or path  # prefer WinUSB interface path if available
+                chosen_path = winusb_path or path  # prefer WinUSB interface path if available
 
-            name = self._get_device_friendly_name(handle, sp_device_info_data, chosen_path)
-            devices.append(UsbDevice(
-                name, chosen_path, self.api,
-                logging_level=self.logging_level, logging_filepath=self.log_filepath
-            ))
+                name = self._get_device_friendly_name(handle, sp_device_info_data, chosen_path)
+                devices.append(UsbDevice(
+                    name, chosen_path, self.api,
+                    logging_level=self.logging_level, logging_filepath=self.log_filepath,
+                    profiler=self.profiler
+                ))
 
-            i += 1
-            member_index = DWORD(i)
-            required_size = c_ulong(0)
-            resize(sp_device_interface_detail_data, sizeof(SpDeviceInterfaceDetailData))
+                self.profiler.log(
+                    "WinUsbPy.enumerate_device",
+                    (perf_counter() - device_start) * 1000,
+                    extra=f"index={i} cb_attempts={cb_attempts} cb_size={used_cb_size} promoted={bool(winusb_path)}"
+                )
+
+                i += 1
+                member_index = DWORD(i)
+                required_size = c_ulong(0)
+                resize(sp_device_interface_detail_data, sizeof(SpDeviceInterfaceDetailData))
 
         return devices
 
     def _get_device_friendly_name(self, handle, sp_device_info_data, default_name: str) -> str:
         """Retrieve the friendly name of the USB device if available."""
+        start = perf_counter()
         buff_friendly_name = ctypes.create_unicode_buffer(250)
+        friendly = default_name
         if self.api.exec_function_setupapi(
             SetupDiGetDeviceRegistryProperty, handle,
             byref(sp_device_info_data), SPDRP_FRIENDLYNAME,
             None, ctypes.byref(buff_friendly_name),
             ctypes.sizeof(buff_friendly_name) - 1, None
         ):
-            return buff_friendly_name.value
-        return default_name
+            friendly = buff_friendly_name.value
+
+        self.profiler.log(
+            "WinUsbPy.get_device_friendly_name",
+            (perf_counter() - start) * 1000,
+            extra=f"found={(friendly != default_name)}"
+        )
+        return friendly
     
     def get_last_error_code(self):
         return self.api.exec_function_kernel32(GetLastError)
